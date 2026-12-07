@@ -17,7 +17,8 @@ from tqdm import tqdm
 import matplotlib.pyplot as plt
 import numpy as np
 import random
-from resnet56_noskip import ResNet
+#from resnet56_noskip import ResNet
+from resnet56 import ResNet
 
 
 # In[2]:
@@ -124,11 +125,27 @@ print("Model device:", next(model.parameters()).device)
 criterion = nn.CrossEntropyLoss()
 
 
-optimizer = torch.optim.Adam(
+#optimizer = torch.optim.Adam(
+#    model.parameters(),
+#    lr=1e-3,
+#    betas=(0.9, 0.999),
+#    eps=1e-8,
+#    weight_decay=5e-4
+#)
+
+#optimizer = torch.optim.SGD(
+#    model.parameters(),
+#    lr=0.1,
+#    momentum=0.0,
+#    weight_decay=5e-4
+#)
+
+# SGD with Nesterov momentum
+optimizer = torch.optim.SGD(
     model.parameters(),
-    lr=1e-3,
-    betas=(0.9, 0.999),
-    eps=1e-8,
+    lr=0.1,
+    momentum=0.9,
+    nesterov=True,
     weight_decay=5e-4
 )
 
@@ -164,7 +181,7 @@ if __name__ == '__main__':
     val_accuracies = []
     import os
 
-    os.makedirs("training/checkpoints/adam/", exist_ok=True)
+    os.makedirs("training/checkpoints/sgd_nesterov/", exist_ok=True)
     epoch_bar = tqdm(range(epochs), desc="Training", unit="epoch")
 
     for epoch in epoch_bar:
@@ -254,9 +271,9 @@ if __name__ == '__main__':
                 "val_acc": val_acc,
                 "lr": scheduler.get_last_lr()[0],
                 "seed": 42,
-                "optimizer": "Adam",
+                "optimizer": "sgd_nesterov:",
                 "rng_state": torch.get_rng_state(),
-            }, f"training/checkpoints/adam/resnet56_epoch_{epoch+1}.pth")
+            }, f"training/checkpoints/sgd_nesterov/resnet56_epoch_{epoch+1}.pth")
         percent_done = 100 * (epoch + 1) / epochs
 
         epoch_bar.set_postfix({
@@ -275,14 +292,14 @@ if __name__ == '__main__':
 
     import json
 
-    with open("training_history_adam.json", "w") as f:
+    with open("training_history_sgd_nesterov.json", "w") as f:
         json.dump(history, f, indent=2)
 # In[17]:
 
 
 # Define filename (saves in current directory)
 if __name__ == '__main__':
-    model_path = 'adam_resnet56_noskip_cifar10.pth'
+    model_path = 'sgd_nesterov_resnet56_cifar10.pth'
     
     # Save the model
     torch.save({
