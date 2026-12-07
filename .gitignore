@@ -3,3 +3,5 @@ training/
 plots/
 results/
 *.npz
+*.pth
+training/checkpoints/
