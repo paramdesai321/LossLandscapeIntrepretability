@@ -36,12 +36,12 @@ from grad_cam import compute_grad_cam
 # CONFIGURATION
 # =============================================================================
 
-EXPERIMENT_NAME = "sgd_nesterov"
+EXPERIMENT_NAME = "sgd_no_momentum"
 EPOCHS = [150, 300]
-CHECKPOINT_DIR = Path("training/checkpoints/sgd_nesterov/run2")
-LANDSCAPE_DIR = Path("results/2d_sgd_nesterov")
-RESULT_DIR = Path("results/grad_cam_weight_sensitivity/sgd_nesterov")
-PLOT_DIR = Path("plots/grad_cam_weight_sensitivity/sgd_nesterov")
+CHECKPOINT_DIR = Path("training/checkpoints/sgd_no_momentum")
+LANDSCAPE_DIR = Path("results/2d_sgd_no_momentum")
+RESULT_DIR = Path("results/grad_cam_weight_sensitivity/sgd_no_momentum")
+PLOT_DIR = Path("plots/grad_cam_weight_sensitivity/sgd_no_momentum")
 
 EXPLICIT_TEST_INDICES: List[int] | None = None
 IMAGES_PER_CLASS = 2
