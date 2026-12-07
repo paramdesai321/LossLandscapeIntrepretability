@@ -5,3 +5,8 @@ results/
 *.npz
 *.pth
 training/checkpoints/
+*.json
+*.log
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
