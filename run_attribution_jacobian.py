@@ -15,23 +15,111 @@ def arguments():
     p.add_argument('--hessian-subset-dir', type=Path)
     p.add_argument('--output-dir', type=Path, required=True)
     p.add_argument('--data-root', type=Path, default=Path('./data'))
-    p.add_argument('--epochs', type=int, nargs='+', default=[100,150,200,250,300])
-    p.add_argument('--epsilons', type=float, nargs='+', default=[.0005,.001,.002])
+    p.add_argument('--epochs', type=int, nargs='+', default=[50,100,150,200,250,300])
+    p.add_argument('--epsilons', type=float, nargs='+', default=[.0005])
     p.add_argument('--directions', nargs='+', choices=['hessian_top','gradient','random'], default=['hessian_top','gradient','random'])
-    p.add_argument('--random-directions', type=int, default=1)
+    p.add_argument('--random-directions', type=int, default=25)
     p.add_argument('--hessian-max-samples', type=int, default=1024)
     p.add_argument('--hessian-batch-size', type=int, default=128)
-    p.add_argument('--lanczos-steps', type=int, default=20)
+    p.add_argument('--lanczos-steps', type=int, default=40)
+    p.add_argument('--top-k-eigenvectors', type=int, default=3)
+    p.add_argument('--eigen-residual-tol', type=float, default=0.01)
     p.add_argument('--attribution-indices-file', type=Path)
     p.add_argument('--images-per-class', type=int, default=10)
-    p.add_argument('--ig-steps', type=int, default=50)
+    p.add_argument('--ig-steps', type=int, default=200)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--device', choices=['auto','cpu','cuda','mps'], default='cpu')
     p.add_argument('--save-maps', action='store_true')
     a = p.parse_args()
     if min(a.epsilons)<=0 or min(a.random_directions,a.ig_steps,a.hessian_batch_size)<1:
         p.error('Positive epsilons, random-directions, ig-steps and batch size required')
+    if not 1 <= a.top_k_eigenvectors <= a.lanczos_steps or a.lanczos_steps < 2 or a.eigen_residual_tol <= 0:
+        p.error('Require 1 <= top-k <= Lanczos steps, at least two steps, and positive residual tolerance')
     return a
+
+
+
+def lanczos_top_eigenpairs(
+    hvp,
+    k: int,
+    dimension: int,
+    steps: int,
+    seed: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict:
+    """Estimate the k largest algebraic Hessian eigenpairs in one Lanczos run.
+
+    Lanczos only calls HVPs.  It never constructs the dense Hessian, which is
+    essential because the model has hundreds of thousands of parameters.
+    """
+
+    if steps < 2:
+        raise ValueError("--lanczos-steps must be at least 2.")
+
+    torch.manual_seed(seed)
+    q = torch.randn(dimension, device=device, dtype=dtype)
+    q = q / torch.linalg.vector_norm(q)
+
+    previous_q = torch.zeros_like(q)
+    previous_beta = torch.zeros((), device=device, dtype=dtype)
+
+    basis: list[torch.Tensor] = []
+    diagonal: list[torch.Tensor] = []
+    off_diagonal: list[torch.Tensor] = []
+
+    for iteration in range(steps):
+        z = hvp(q)
+
+        if iteration > 0:
+            z = z - previous_beta * previous_q
+
+        alpha = torch.dot(q, z)
+        z = z - alpha * q
+
+        # Full reorthogonalization is more stable than relying only on the
+        # three-term Lanczos recurrence when eigenvalues are clustered.
+        for _ in range(2):
+            for basis_vector in basis:
+                z = z - torch.dot(basis_vector, z) * basis_vector
+
+        beta = torch.linalg.vector_norm(z)
+
+        basis.append(q.detach().clone())
+        diagonal.append(alpha.detach())
+
+        if float(beta.item()) < 1e-7 or iteration == steps - 1:
+            break
+
+        off_diagonal.append(beta.detach())
+        previous_q = q
+        previous_beta = beta
+        q = z / beta
+
+    tridiagonal = torch.diag(torch.stack(diagonal))
+    if off_diagonal:
+        off = torch.stack(off_diagonal)
+        tridiagonal = tridiagonal + torch.diag(off, diagonal=1)
+        tridiagonal = tridiagonal + torch.diag(off, diagonal=-1)
+
+    ritz_values, ritz_vectors = torch.linalg.eigh(tridiagonal.detach().cpu())
+    basis_matrix = torch.stack(basis, dim=1).detach().cpu()
+
+    if len(ritz_values) < k:
+        raise RuntimeError(f"Lanczos terminated with only {len(ritz_values)} Ritz vectors; requested {k}")
+    vectors_cpu = basis_matrix @ ritz_vectors[:, -k:].flip(1)
+    pairs = []
+    for i in range(k):
+        v = vectors_cpu[:, i].to(device=device, dtype=dtype)
+        v = v / v.norm()
+        hv = hvp(v)
+        rayleigh = torch.dot(v, hv)
+        residual = (hv - rayleigh * v).norm()
+        pairs.append(dict(rank=i+1, eigenvalue=float(ritz_values[-1-i]),
+                          rayleigh_quotient=float(rayleigh.item()),
+                          relative_residual=float((residual / rayleigh.abs().clamp_min(1e-12)).item()),
+                          absolute_residual=float(residual.item()), vector=v.detach()))
+    return dict(pairs=pairs, ritz_values=ritz_values.numpy(), iterations=len(ritz_values))
 
 
 def loss_gradient(model, params, loader, count, device):
@@ -97,7 +185,7 @@ def main():
     model = base.ResNet(num_classes=10,n=9).to(device).eval()
     params = [p for p in model.parameters() if p.requires_grad]
     criterion = torch.nn.CrossEntropyLoss()
-    rows, summaries = [], []
+    rows, summaries, eigen_rows = [], [], []
     config = {k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()}
     (a.output_dir/'run_config.json').write_text(json.dumps(config,indent=2))
     for epoch in sorted(set(a.epochs)):
@@ -109,12 +197,26 @@ def main():
         g = loss_gradient(model,params,loader,count,device)
         gnorm = float(g.norm().item())
         hvp = base.make_hvp_function(model,params,loader,count,criterion,device)
-        eig = base.lanczos_top_eigenpair(hvp,theta.numel(),a.lanczos_steps,a.seed,device,theta.dtype)
-        top = eig['top_vector']
-        # Orient the eigenvector towards positive first-order loss change.
-        if torch.dot(top,g).item()<0: top = -top
-        directions = {}
-        if 'hessian_top' in a.directions: directions['hessian_top'] = top
+        eig = lanczos_top_eigenpairs(hvp,a.top_k_eigenvectors,theta.numel(),a.lanczos_steps,a.seed,device,theta.dtype)
+        pairs = eig['pairs']
+        directions, eigen_by_name = {}, {}
+        for pair in pairs:
+            v = pair['vector']
+            if torch.dot(v,g).item()<0: v = -v
+            pair['vector'] = v
+            name = f"hessian_top_{pair['rank']}"
+            eigen_by_name[name] = pair
+            if 'hessian_top' in a.directions: directions[name] = v
+            ok = pair['relative_residual'] <= a.eigen_residual_tol
+            eigen_rows.append(dict(epoch=epoch, direction=name, lanczos_iterations=eig['iterations'],
+                residual_pass=ok, **{key:value for key,value in pair.items() if key!='vector'}))
+            print(f"  {name}: Ritz={pair['eigenvalue']:.6g}, residual={pair['relative_residual']:.3g}" + ('' if ok else ' WARNING: eigenpair not converged'), flush=True)
+        top = pairs[0]['vector']
+        base.write_csv(a.output_dir/'eigenpair_diagnostics.csv',eigen_rows)
+        np.save(a.output_dir/f'ritz_values_{epoch}.npy',eig['ritz_values'])
+        q = torch.stack([pair['vector'] for pair in pairs])
+        np.save(a.output_dir/f'eigenvector_gram_{epoch}.npy',(q @ q.T).detach().cpu().numpy())
+        del q
         if 'gradient' in a.directions and gnorm>1e-12: directions['gradient'] = g/gnorm
         elif 'gradient' in a.directions: print('Skipping near-zero gradient direction')
         if 'random' in a.directions:
@@ -123,11 +225,12 @@ def main():
                 v = torch.randn(theta.numel(),generator=rng,dtype=theta.dtype).to(device)
                 directions[f'random_{i}'] = v/v.norm()
         center = evaluate(model,params,state,theta,images,device,a.ig_steps)
-        print(f'Epoch {epoch}: lambda_max={eig["top_eigenvalue"]:.6g}, gradient norm={gnorm:.6g}',flush=True)
+        print(f'Epoch {epoch}: lambda_max={pairs[0]["eigenvalue"]:.6g}, gradient norm={gnorm:.6g}',flush=True)
         for name,v in directions.items():
             base.restore_checkpoint_state(model,state)
             slope = float(torch.dot(g,v).item())
-            curvature = float(torch.dot(v,hvp(v)).item()) if name!='hessian_top' else eig['rayleigh_quotient']
+            pair = eigen_by_name.get(name)
+            curvature = pair['rayleigh_quotient'] if pair else float(torch.dot(v,hvp(v)).item())
             np.save(a.output_dir/f'direction_{epoch}_{name}.npy',v.detach().cpu().numpy())
             for eps in sorted(set(a.epsilons)):
                 d = eps*theta_norm
@@ -136,7 +239,12 @@ def main():
                 minus = evaluate(model,params,state,theta-d*v,images,device,a.ig_steps)
                 base.restore_checkpoint_state(model,state)
                 meta = dict(epoch=epoch,direction=name,epsilon=eps,delta=d,parameter_norm=theta_norm,
-                            lambda_max=eig['top_eigenvalue'],eigenvector_relative_residual=eig['relative_residual'],
+                            lambda_max=pairs[0]['eigenvalue'],
+                            eigen_rank=pair['rank'] if pair else np.nan,
+                            eigenvalue=pair['eigenvalue'] if pair else np.nan,
+                            eigenvector_relative_residual=pair['relative_residual'] if pair else np.nan,
+                            top_eigenvector_relative_residual=pairs[0]['relative_residual'],
+                            eigenpair_residual_pass=float(pair['relative_residual']<=a.eigen_residual_tol) if pair else np.nan,
                             gradient_norm=gnorm,directional_gradient=slope,directional_curvature=curvature,
                             abs_alignment_hessian=float(torch.dot(v,top).abs().item()),
                             center_loss=loss0,plus_loss=loss['plus_loss'],minus_loss=loss['minus_loss'],
@@ -145,6 +253,7 @@ def main():
                             max_observed_loss_increase=max(loss['plus_loss'],loss['minus_loss'])-loss0,
                             plus_taylor_residual=loss['plus_loss']-loss0-d*slope-.5*d*d*curvature,
                             minus_taylor_residual=loss['minus_loss']-loss0+d*slope-.5*d*d*curvature)
+                meta.update({f"abs_alignment_hessian_{p['rank']}":float(torch.dot(v,p['vector']).abs().item()) for p in pairs})
                 group = []
                 for (idx,x,y),c,p,m in zip(images,center,plus,minus):
                     row = dict(meta,image_index=idx,target=y)
